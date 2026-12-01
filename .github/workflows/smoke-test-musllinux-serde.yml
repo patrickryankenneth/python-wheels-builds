@@ -70,16 +70,20 @@ jobs:
 
       - name: Build serde crate cold, then rebuild to prove sccache reuse
         run: |
-          python3 .github/scripts/mark.py build start
-          docker run --rm \
+          docker run -d --name build \
             -v ~/pywheels-cache/cargo-registry:/opt/cargo/registry \
             -v ~/pywheels-cache/cargo-git:/opt/cargo/git \
             -v ~/pywheels-cache/cargo-target:/cargo-target \
             -v ~/pywheels-cache/sccache:/sccache \
             -v "${{ github.workspace }}/.github/scripts/serde-probe.sh:/serde-probe.sh:ro" \
-            "${IMAGE}:latest" \
-            sh /serde-probe.sh
+            "${IMAGE}:latest" sleep infinity
+          PID="$(docker inspect -f '{{.State.Pid}}' build)"
+          cut -d: -f3 "/proc/$PID/cgroup" > "$RUNNER_TEMP/cgroup.path"
+          sleep 2
+          python3 .github/scripts/mark.py build start
+          docker exec build sh /serde-probe.sh
           python3 .github/scripts/mark.py build end
+          docker rm -f build
 
       # Same fix as the real build workflow - the container above ran as
       # root, so this chowns the host-visible bind mounts back to the

@@ -35,13 +35,28 @@ CPUS = int(E("CPUS") or cg_cpus())
 INTERVAL = float(E("SAMPLE_INTERVAL") or 1)
 
 CG = E("CGROUP_PATH")
-CGD = "/sys/fs/cgroup" + CG if CG else None
+CGD = None
+CGF = os.path.join(E("RUNNER_TEMP", "/tmp"), "cgroup.path")
+
+def cgd():
+    if CG:
+        return "/sys/fs/cgroup" + CG
+    try:
+        v = open(CGF).read().strip()
+        return "/sys/fs/cgroup" + v if v else None
+    except Exception:
+        return None
 _last = [None, None]
 
 def _rd(f):
     return open(CGD + "/" + f).read()
 
 def cg_sample(hcpu, hmem):
+    global CGD
+    new = cgd()
+    if new != CGD:
+        CGD = new
+        _last[0] = None
     out = {"host_cpu_pct": hcpu, "host_mem_used_mb": hmem, "cpu_pct": hcpu, "mem_used_mb": hmem}
     if not CGD:
         return out
