@@ -68,76 +68,18 @@ jobs:
                    ~/pywheels-cache/cargo-target \
                    ~/pywheels-cache/sccache
 
-      # Written as a script file and bind-mounted in, rather than an
-      # inline `docker run ... sh -c '...'` with nested heredocs - a
-      # single mounted file is far easier to read and edit than trying to
-      # nest quoting inside quoting inside YAML.
-      - name: Write serde probe script
-        run: |
-          cat > serde-probe.sh << 'EOF'
-          #!/bin/sh
-          set -eu
-          mkdir -p /tmp/serde-probe/src
-          cd /tmp/serde-probe
-
-          cat > Cargo.toml << 'INNER'
-          [package]
-          name = "serde-probe"
-          version = "0.1.0"
-          edition = "2021"
-
-          [dependencies]
-          serde = { version = "1", features = ["derive"] }
-          serde_json = "1"
-          INNER
-
-          cat > src/lib.rs << 'INNER'
-          use serde::{Serialize, Deserialize};
-
-          #[derive(Serialize, Deserialize, Debug)]
-          pub struct Probe { pub value: u32 }
-
-          pub fn roundtrip() -> bool {
-              let p = Probe { value: 42 };
-              let json = serde_json::to_string(&p).unwrap();
-              let back: Probe = serde_json::from_str(&json).unwrap();
-              back.value == 42
-          }
-          INNER
-
-          echo "== cold build (expect mostly cache misses) =="
-          cargo build --release
-          sccache --show-stats
-
-          echo "== clearing \$CARGO_TARGET_DIR, rebuilding (expect cache hits) =="
-          # $CARGO_TARGET_DIR is itself a bind-mount point (-v .../cargo-target:/cargo-target),
-          # so `rm -rf "$CARGO_TARGET_DIR"` fails with "Resource busy" - you can't unlink a
-          # directory that's an active mount. Empty its contents instead of removing it.
-          find "$CARGO_TARGET_DIR" -mindepth 1 -delete
-          cargo build --release
-
-          echo "-- stats after rebuild --"
-          sccache --show-stats
-
-          hits=$(sccache --show-stats | awk '/Cache hits/ { print $NF; exit }')
-          echo "cache hits after rebuild: ${hits:-0}"
-          if [ "${hits:-0}" -le 0 ]; then
-            echo "sccache reported zero cache hits on rebuild - cache is not being reused" >&2
-            exit 1
-          fi
-          EOF
-          chmod +x serde-probe.sh
-
       - name: Build serde crate cold, then rebuild to prove sccache reuse
         run: |
+          python3 .github/scripts/mark.py build start
           docker run --rm \
             -v ~/pywheels-cache/cargo-registry:/opt/cargo/registry \
             -v ~/pywheels-cache/cargo-git:/opt/cargo/git \
             -v ~/pywheels-cache/cargo-target:/cargo-target \
             -v ~/pywheels-cache/sccache:/sccache \
-            -v "${{ github.workspace }}/serde-probe.sh:/serde-probe.sh:ro" \
+            -v "${{ github.workspace }}/.github/scripts/serde-probe.sh:/serde-probe.sh:ro" \
             "${IMAGE}:latest" \
             sh /serde-probe.sh
+          python3 .github/scripts/mark.py build end
 
       # Same fix as the real build workflow - the container above ran as
       # root, so this chowns the host-visible bind mounts back to the
