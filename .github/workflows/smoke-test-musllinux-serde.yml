@@ -37,6 +37,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    environment: telemetry
     env:
       MONGO_URI: ${{ secrets.TELEMETRY_MONGO_URI }}
       EXECUTOR: github-hosted
