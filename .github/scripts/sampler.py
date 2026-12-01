@@ -6,7 +6,7 @@ E = os.environ.get
 stop = os.path.join(E("RUNNER_TEMP", "/tmp"), "telemetry.stop")
 base = {"run": E("RUN_KEY") or E("GITHUB_RUN_ID"), "repo": E("GITHUB_REPOSITORY"),
         "workflow": E("GITHUB_WORKFLOW"), "job": E("GITHUB_JOB"),
-        "runner": E("RUNNER_NAME"), "os": E("RUNNER_OS"), "arch": E("RUNNER_ARCH")}
+        "gh_run_id": E("GITHUB_RUN_ID"), "runner": E("RUNNER_NAME"), "os": E("RUNNER_OS"), "arch": E("RUNNER_ARCH")}
 col = MongoClient(E("MONGO_URI"), serverSelectionTimeoutMS=8000)["pipeline-telemetry"]["samples"]
 def cpu_model():
     try:
@@ -79,6 +79,8 @@ col.insert_one({**base, "type": "meta", "ts": now(), "ip": ip, "cpus": CPUS, "cg
                 "mem_total_mb": psutil.virtual_memory().total >> 20,
                 "cpu_model": cpu_model(), "py": platform.python_version(), "executor": E("EXECUTOR"), "build_mode": E("BUILD_MODE"), "cache_state": E("CACHE_STATE")})
 
+open(os.path.join(E("RUNNER_TEMP", "/tmp"), "telemetry.ready"), "w").close()
+
 def flush(buf):
     if buf:
         try: col.insert_many(buf)
@@ -98,6 +100,6 @@ while not os.path.exists(stop):
         "net_rx_mb": (n.bytes_recv - pn.bytes_recv) / 2**20,
         "net_tx_mb": (n.bytes_sent - pn.bytes_sent) / 2**20})
     pd, pn = d, n
-    if time.time() - last > 10: flush(buf); last = time.time()
+    if time.time() - last > 2: flush(buf); last = time.time()
 flush(buf)
 col.insert_one({**base, "type": "done", "ts": now()})

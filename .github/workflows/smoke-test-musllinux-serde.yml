@@ -13,9 +13,15 @@ name: smoke-test-musllinux-serde
 # Pulls the existing image rather than building it - this finishes in
 # well under 2 minutes even on a cold cache.
 
+run-name: smoke-serde ${{ inputs.correlation_id }}
+
 on:
   workflow_dispatch:
     inputs:
+      correlation_id:
+        description: "Pod name from vk-bridge; becomes the Atlas run key"
+        required: false
+        default: ""
       cold:
         description: "Start with an empty sccache (no cache restore)"
         type: boolean
@@ -34,6 +40,7 @@ jobs:
     env:
       MONGO_URI: ${{ secrets.TELEMETRY_MONGO_URI }}
       EXECUTOR: github-hosted
+      RUN_KEY: ${{ inputs.correlation_id || github.run_id }}
       BUILD_MODE: container
       CACHE_STATE: ${{ inputs.cold && 'cold' || 'warm' }}
       SAMPLE_INTERVAL: "0.25"
@@ -48,6 +55,7 @@ jobs:
         run: |
           python3 -m pip install -q pymongo psutil || python3 -m pip install -q --break-system-packages pymongo psutil
           nohup python3 .github/scripts/sampler.py >/dev/null 2>&1 &
+          for i in $(seq 1 30); do [ -f "$RUNNER_TEMP/telemetry.ready" ] && break; sleep 1; done
 
       - name: Log in to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
