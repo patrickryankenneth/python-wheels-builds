@@ -26,7 +26,23 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      MONGO_URI: ${{ secrets.TELEMETRY_MONGO_URI }}
+      EXECUTOR: github-hosted
+      BUILD_MODE: container
+      CACHE_STATE: serde-cold-then-warm
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Start telemetry
+        shell: bash
+        run: |
+          python3 -m pip install -q pymongo psutil || python3 -m pip install -q --break-system-packages pymongo psutil
+          nohup python3 .github/scripts/sampler.py >/dev/null 2>&1 &
+
       - name: Log in to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
 
@@ -136,3 +152,8 @@ jobs:
             -v ~/pywheels-cache/sccache:/sccache \
             "${IMAGE}:latest" \
             chown -R "$(id -u):$(id -g)" /opt/cargo/registry /opt/cargo/git /cargo-target /sccache
+
+      - name: Stop telemetry
+        if: always()
+        shell: bash
+        run: touch "$RUNNER_TEMP/telemetry.stop"; sleep 12
