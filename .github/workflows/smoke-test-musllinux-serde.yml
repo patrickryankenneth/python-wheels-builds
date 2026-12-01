@@ -13,8 +13,19 @@ name: smoke-test-musllinux-serde
 # Pulls the existing image rather than building it - this finishes in
 # well under 2 minutes even on a cold cache.
 
+run-name: smoke-serde ${{ inputs.correlation_id }}
+
 on:
   workflow_dispatch:
+    inputs:
+      correlation_id:
+        description: "Pod name from vk-bridge; becomes the Atlas run key"
+        required: false
+        default: ""
+      cold:
+        description: "Start with an empty sccache (no cache restore)"
+        type: boolean
+        default: false
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/pywheels-alpine-builder
@@ -26,7 +37,27 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    environment: telemetry
+    env:
+      MONGO_URI: ${{ secrets.TELEMETRY_MONGO_URI }}
+      EXECUTOR: github-hosted
+      RUN_KEY: ${{ inputs.correlation_id || github.run_id }}
+      BUILD_MODE: container
+      CACHE_STATE: ${{ inputs.cold && 'cold' || 'warm' }}
+      SAMPLE_INTERVAL: "0.25"
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Start telemetry
+        shell: bash
+        run: |
+          python3 -m pip install -q pymongo psutil || python3 -m pip install -q --break-system-packages pymongo psutil
+          nohup python3 .github/scripts/sampler.py >/dev/null 2>&1 &
+          for i in $(seq 1 30); do [ -f "$RUNNER_TEMP/telemetry.ready" ] && break; sleep 1; done
+
       - name: Log in to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
 
@@ -41,9 +72,8 @@ jobs:
             ~/pywheels-cache/cargo-git
             ~/pywheels-cache/cargo-target
             ~/pywheels-cache/sccache
-          key: smoke-musllinux-serde-${{ hashFiles('environments/alpine-3.20-musl/Containerfile') }}
-          restore-keys: |
-            smoke-musllinux-serde-
+          key: smoke-musllinux-serde-${{ hashFiles('environments/alpine-3.20-musl/Containerfile') }}${{ inputs.cold && format('-cold-{0}', github.run_id) || '' }}
+          restore-keys: ${{ inputs.cold && 'no-match-' || 'smoke-musllinux-serde-' }}
 
       - name: Prepare cache dirs
         run: |
@@ -52,76 +82,22 @@ jobs:
                    ~/pywheels-cache/cargo-target \
                    ~/pywheels-cache/sccache
 
-      # Written as a script file and bind-mounted in, rather than an
-      # inline `docker run ... sh -c '...'` with nested heredocs - a
-      # single mounted file is far easier to read and edit than trying to
-      # nest quoting inside quoting inside YAML.
-      - name: Write serde probe script
-        run: |
-          cat > serde-probe.sh << 'EOF'
-          #!/bin/sh
-          set -eu
-          mkdir -p /tmp/serde-probe/src
-          cd /tmp/serde-probe
-
-          cat > Cargo.toml << 'INNER'
-          [package]
-          name = "serde-probe"
-          version = "0.1.0"
-          edition = "2021"
-
-          [dependencies]
-          serde = { version = "1", features = ["derive"] }
-          serde_json = "1"
-          INNER
-
-          cat > src/lib.rs << 'INNER'
-          use serde::{Serialize, Deserialize};
-
-          #[derive(Serialize, Deserialize, Debug)]
-          pub struct Probe { pub value: u32 }
-
-          pub fn roundtrip() -> bool {
-              let p = Probe { value: 42 };
-              let json = serde_json::to_string(&p).unwrap();
-              let back: Probe = serde_json::from_str(&json).unwrap();
-              back.value == 42
-          }
-          INNER
-
-          echo "== cold build (expect mostly cache misses) =="
-          cargo build --release
-          sccache --show-stats
-
-          echo "== clearing \$CARGO_TARGET_DIR, rebuilding (expect cache hits) =="
-          # $CARGO_TARGET_DIR is itself a bind-mount point (-v .../cargo-target:/cargo-target),
-          # so `rm -rf "$CARGO_TARGET_DIR"` fails with "Resource busy" - you can't unlink a
-          # directory that's an active mount. Empty its contents instead of removing it.
-          find "$CARGO_TARGET_DIR" -mindepth 1 -delete
-          cargo build --release
-
-          echo "-- stats after rebuild --"
-          sccache --show-stats
-
-          hits=$(sccache --show-stats | awk '/Cache hits/ { print $NF; exit }')
-          echo "cache hits after rebuild: ${hits:-0}"
-          if [ "${hits:-0}" -le 0 ]; then
-            echo "sccache reported zero cache hits on rebuild - cache is not being reused" >&2
-            exit 1
-          fi
-          EOF
-          chmod +x serde-probe.sh
-
       - name: Build serde crate cold, then rebuild to prove sccache reuse
         run: |
-          docker run --rm \
+          docker run -d --name build \
             -v ~/pywheels-cache/cargo-registry:/opt/cargo/registry \
             -v ~/pywheels-cache/cargo-git:/opt/cargo/git \
             -v ~/pywheels-cache/cargo-target:/cargo-target \
             -v ~/pywheels-cache/sccache:/sccache \
-            -v "${{ github.workspace }}/serde-probe.sh:/serde-probe.sh:ro" \
-            "${IMAGE}:latest" \
-            sh /serde-probe.sh
+            -v "${{ github.workspace }}/.github/scripts/serde-probe.sh:/serde-probe.sh:ro" \
+            "${IMAGE}:latest" sleep infinity
+          PID="$(docker inspect -f '{{.State.Pid}}' build)"
+          cut -d: -f3 "/proc/$PID/cgroup" > "$RUNNER_TEMP/cgroup.path"
+          sleep 2
+          python3 .github/scripts/mark.py build start
+          docker exec build sh /serde-probe.sh
+          python3 .github/scripts/mark.py build end
+          docker rm -f build
 
       # Same fix as the real build workflow - the container above ran as
       # root, so this chowns the host-visible bind mounts back to the
@@ -136,3 +112,8 @@ jobs:
             -v ~/pywheels-cache/sccache:/sccache \
             "${IMAGE}:latest" \
             chown -R "$(id -u):$(id -g)" /opt/cargo/registry /opt/cargo/git /cargo-target /sccache
+
+      - name: Stop telemetry
+        if: always()
+        shell: bash
+        run: touch "$RUNNER_TEMP/telemetry.stop"; sleep 12
